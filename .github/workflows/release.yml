@@ -18,6 +18,7 @@ on:
       tag:
         description: "要发布的 tag"
         required: true
+        type: string
 
 permissions:
   contents: write
