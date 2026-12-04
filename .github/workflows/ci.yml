@@ -1,0 +1,162 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # 本仓库只用标准库、不需要 cgo：显式关闭能让 Windows 在没有 gcc 的
+  # runner 上也直接通过；race 检测在单独步骤里显式打开。
+  CGO_ENABLED: "0"
+  GOFLAGS: "-mod=mod"
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            race: true
+          - os: macos-latest
+            race: false
+          - os: windows-latest
+            race: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 环境诊断
+        shell: bash
+        run: |
+          go version
+          go env GOOS GOARCH CGO_ENABLED GOCACHE GOMODCACHE
+          echo "--- go.mod ---"
+          cat go.mod
+
+      - name: gofmt
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未格式化："
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build -trimpath ./...
+
+      # Linux 用 race 检测并发问题；macOS/Windows 保持纯静态构建的普通测试。
+      - name: go test (race, linux)
+        if: matrix.race
+        env:
+          CGO_ENABLED: "1"
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -count=1 -timeout 300s ./... 2>&1 | tee test-race.log
+
+      - name: go test (macos/windows)
+        if: ${{ !matrix.race }}
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -count=1 -timeout 300s ./... 2>&1 | tee test.log
+
+      # 在 Linux 上跑真实二进制的端到端冒烟：帮助分派、本地检索、
+      # 统计、缓存、机器可读输出边界。
+      - name: CLI 冒烟测试 (linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -e
+          mkdir -p build
+          go build -trimpath -o build/weep ./cmd/weep
+          ./tests/cli_smoke.sh ./build/weep
+
+      # 失败时直接将关键报错写入 Job Summary，无需下载日志产物即可排障。
+      - name: 输出失败摘要
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### 失败日志摘要 (${{ matrix.os }})"
+            echo '```text'
+            for file in test-race.log test.log; do
+              if [ -f "$file" ]; then
+                echo "=== $file ==="
+                tail -n 120 "$file"
+              fi
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传测试日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-${{ matrix.os }}
+          path: |
+            test.log
+            test-race.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  cross:
+    name: cross-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # 覆盖发布矩阵的全部目标（含 Termux 的 android/arm64），
+      # 任何平台编译失败都在 PR 阶段暴露，而不是等到发版。
+      - name: build all targets
+        shell: bash
+        run: |
+          set -e
+          for target in \
+            darwin/amd64 darwin/arm64 \
+            linux/amd64 linux/arm64 linux/arm \
+            windows/amd64 windows/arm64 \
+            android/arm64 \
+            freebsd/amd64; do
+            os="${target%/*}"; arch="${target#*/}"
+            echo "→ ${os}/${arch}"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+              go build -trimpath -o /dev/null ./cmd/weep
+          done
+
+      # Windows 的类型检查不能等到发版：go vet 会跨平台检查全部包。
+      - name: windows vet
+        shell: bash
+        run: |
+          set -e
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...

@@ -1,0 +1,226 @@
+name: Release
+
+# 三种触发方式：
+#   1) 手工推送 tag（v1.2.3）→ 自动发布；
+#   2) Actions 页面 workflow_dispatch，可指定 tag（留空时自动取最新 v* tag）；
+#   3) 其他工作流通过 workflow_call 调起（预留）。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 tag（如 v0.1.0），留空则自动使用最新 v* tag"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: "要发布的 tag"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  # 先校验并确定版本 tag：避免误触 workflow_dispatch 时
+  # 盲目拉起 9 个跨平台构建作业一起失败。
+  validate:
+    name: 校验发布 tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 解析并校验版本 tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -e
+          git fetch --tags --force
+
+          version="$INPUT_TAG"
+          if [ -z "$version" ]; then
+            if [ "$REF_TYPE" = "tag" ]; then
+              version="$REF_NAME"
+            else
+              version="$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
+              echo "workflow_dispatch 未指定 tag，自动回退到最新 tag: ${version:-（无）}"
+            fi
+          fi
+
+          # 版本比较只认 vMAJOR.MINOR.PATCH：其它形态（v0.1、nightly、带后缀）
+          # 会让 update 的比较逻辑失真，干脆在发版前拒绝。
+          if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag 必须形如 vMAJOR.MINOR.PATCH，当前: ${version:-（空）}"
+            exit 1
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/${version}" > /dev/null; then
+            echo "::error::仓库中不存在 tag: ${version}（请先打标或填写已有 tag）"
+            exit 1
+          fi
+
+          echo "版本 tag 合法且存在: $version"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: validate
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          # GOARCH=arm 在发布侧统一打成 armv7（32 位 ARM 板卡与旧手机）
+          - goos: linux
+            goarch: arm
+            arch_label: armv7
+          - goos: windows
+            goarch: amd64
+          - goos: windows
+            goarch: arm64
+          # Termux：GOOS=android 是 Termux 下 go build 的目标三元组
+          - goos: android
+            goarch: arm64
+          - goos: freebsd
+            goarch: amd64
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.version }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 计算资产名
+        id: meta
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+        run: |
+          set -e
+          version_no_v="${VERSION#v}"
+          arch="${GOARCH}"
+          if [ -n "$ARCH_LABEL" ]; then
+            arch="$ARCH_LABEL"
+          fi
+
+          # 命名必须与 internal/functions/update.go 的 assetNameFor 完全一致。
+          if [ "$GOOS" = "windows" ]; then
+            asset="weep_${version_no_v}_${GOOS}_${arch}.zip"
+          else
+            asset="weep_${version_no_v}_${GOOS}_${arch}.tar.gz"
+          fi
+
+          echo "arch=${arch}" >> "$GITHUB_OUTPUT"
+          echo "asset=${asset}" >> "$GITHUB_OUTPUT"
+
+      - name: 编译
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          LD_VERSION: ${{ env.VERSION }}
+        run: |
+          set -e
+          CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+            go build -trimpath \
+            -ldflags "-X github.com/NezhaCyber/weep/internal/constants.BuildVersion=${LD_VERSION}" \
+            -o dist/weep ./cmd/weep
+
+          if [ "$GOOS" = "windows" ]; then
+            mv dist/weep dist/weep.exe
+          fi
+
+      - name: 打包
+        env:
+          GOOS: ${{ matrix.goos }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          set -e
+          cd dist
+          if [ "$GOOS" = "windows" ]; then
+            zip -q "$ASSET" weep.exe
+          else
+            chmod +x weep
+            tar czf "$ASSET" weep
+          fi
+
+          sha256sum "$ASSET" > "$ASSET.sha256"
+          cat "$ASSET.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.asset }}
+          path: |
+            dist/${{ steps.meta.outputs.asset }}
+            dist/${{ steps.meta.outputs.asset }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: 发布
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.version }}
+
+      - name: 汇总资产
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 生成 checksums 与版本信息
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -e
+          cd dist
+          ls -l
+
+          version_no_v="${VERSION#v}"
+          checksums="weep_${version_no_v}_checksums.txt"
+
+          : > "$checksums"
+          for file in $(ls | grep -Ev '\.sha256$|checksums\.txt$'); do
+            sha256sum "$file" >> "$checksums"
+          done
+
+          echo "--- $checksums ---"
+          cat "$checksums"
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate.outputs.version }}
+          name: ${{ needs.validate.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*_checksums.txt

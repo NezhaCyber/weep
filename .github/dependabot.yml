@@ -1,0 +1,13 @@
+version: 2
+
+updates:
+  # 当前只依赖标准库；保留这条是为了后续引入依赖时自动收到安全更新。
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
