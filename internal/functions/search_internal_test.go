@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -323,7 +324,7 @@ func TestSearchLocalOutputFile(t *testing.T) {
 		t.Errorf("CSV 内容错误:\n%s", content)
 	}
 
-	if info, err := os.Stat(outputPath); err == nil && info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(outputPath); err == nil && runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("文件权限 = %o，期望 600", info.Mode().Perm())
 	}
 }
@@ -382,6 +383,10 @@ func TestDatabaseStatsAndGrep(t *testing.T) {
 
 func TestCacheCommandLifecycle(t *testing.T) {
 	prepareEnv(t)
+
+	// 强制非交互：Confirm 不读 stdin，Windows CI 上也不会因控制台输入卡住。
+	utilities.SetInteractive(false)
+	defer utilities.SetInteractive(true)
 
 	if err := storage.SaveCache(storage.Entry{
 		Source:  "proxynova",

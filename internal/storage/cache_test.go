@@ -3,6 +3,7 @@ package storage
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -54,8 +55,12 @@ func TestCacheRoundTrip(t *testing.T) {
 		t.Fatalf("缓存文件不存在: %v", err)
 	}
 
-	if permission := info.Mode().Perm(); permission != constants.FILE_PERMISSION {
-		t.Errorf("缓存权限 = %o，期望 %o", permission, constants.FILE_PERMISSION)
+	// Windows 用 ACL 而不是 POSIX 权限位，os.Stat 会把可写文件报成 0666；
+	// 这类断言只在 Unix 上有意义。
+	if runtime.GOOS != "windows" {
+		if permission := info.Mode().Perm(); permission != constants.FILE_PERMISSION {
+			t.Errorf("缓存权限 = %o，期望 %o", permission, constants.FILE_PERMISSION)
+		}
 	}
 }
 
@@ -202,7 +207,7 @@ func TestWriteFileAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if info.Mode().Perm() != constants.FILE_PERMISSION {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != constants.FILE_PERMISSION {
 		t.Errorf("权限 = %o，期望 %o", info.Mode().Perm(), constants.FILE_PERMISSION)
 	}
 }

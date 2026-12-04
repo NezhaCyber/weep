@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -234,7 +235,8 @@ func TestWriteResultFile(t *testing.T) {
 		t.Fatalf("文件不存在: %v", err)
 	}
 
-	if info.Mode().Perm() != 0o600 {
+	// Windows 不暴露 POSIX 权限位（可写文件统一报 0666）。
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("权限 = %o，期望 600", info.Mode().Perm())
 	}
 
