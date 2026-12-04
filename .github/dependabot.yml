@@ -11,3 +11,9 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # actions 的 major 版本经常是破坏性变更（v4 → v7 未必存在/可用）。
+    # 只跟 minor/patch，避免把一个刚发布的仓库刷满失败的 PR。
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
